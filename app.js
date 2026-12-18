@@ -251,12 +251,13 @@ function construirRefs() {
   const vis = refsGroup ? refsGroup.visible : true;
   refsGroup = new THREE.Group();
   refsGroup.visible = vis;
-  for (const r of REFS) {
+  const elegidos = GEO ? ['refA', 'refB'].map((id) => $(id).value).filter((v) => v && v.startsWith('g:')).map(buscarRef) : [];
+  for (const r of [...REFS, ...elegidos]) {
     const p = toThree(r.p);
     const tam = EDIF ? 10 : 1;
     const bola = new THREE.Mesh(new THREE.SphereGeometry(0.04 * tam, 16, 12), new THREE.MeshBasicMaterial({ color: 0xffd60a }));
     bola.position.copy(p);
-    const sp = etiqueta(r.n);
+    const sp = etiqueta(r.n.replace('g:', ''));
     sp.position.copy(p).add(new V3(0, 0.3 * tam, 0));
     sp.scale.setScalar(0.28 * tam);
     refsGroup.add(bola, sp);
@@ -432,7 +433,7 @@ function aplicarSeleccion() {
   mostrarSeleccion(null);
   construirConcreto();
   construirAcero();
-  construirRefs();
+  llenarRefs();
   panelCapas();
   panelElementos();
   encuadrar();
@@ -501,12 +502,12 @@ async function cargar(nombre) {
   $('loteSel').innerHTML = LOTES.map((l) => `<option value="${l.id}" ${l.id === nombre ? 'selected' : ''}>${l.nombre} (${l.elementos} elem.)</option>`).join('');
   estado(`Cargando ${LOTES.find((l) => l.id === nombre)?.nombre || nombre}…`);
   LOTE = await leerModelo(nombre);
+  if (!GEO) try { GEO = await leerModelo('geo'); } catch { GEO = null; }
   if (LOTE.tipo === 'edificio') return cargarEdificio();
   barsAll = LOTE.barras.map((b) => ({ b, g: b.g, pts: b.p.map(toThree) }));
   elegirDefecto();
   const ref = aplicarSeleccion();
-  const sel = (id) => { const s = $(id); s.innerHTML = ['1', '2', '3', '4'].map((n) => `<option value="${n}">${n}</option>`).join(''); };
-  sel('refA'); sel('refB'); $('refB').value = '2';
+  llenarRefs();
   estado(`${LOTE.nombre}: ${LOTE.elementos.length} elementos. Mostrando ${selec.size} (${barsData.length} barras). Usa "Elementos" para elegir qué ver. Referencia: ${ref.marca}.`);
   setTimeout(() => estado(''), 7000);
 }
@@ -609,8 +610,7 @@ function cargarEdificio() {
   panelCapas();
   panelNiveles();
   encuadrar();
-  const sel = (id) => { const s = $(id); s.innerHTML = ['1', '2', '3', '4'].map((n) => `<option value="${n}">${n}</option>`).join(''); };
-  sel('refA'); sel('refB'); $('refB').value = '2';
+  llenarRefs();
   const sz = b.getSize(new V3());
   $('nombreModelo').textContent = `${LOTE.proyecto} · Edificio completo`;
   estado(`Edificio: ${LOTE.niveles.length} niveles, ${Math.round(nSeg / 1000)} mil tramos de acero. ${sz.x.toFixed(0)} × ${sz.z.toFixed(0)} m en planta, ${sz.y.toFixed(0)} m de alto. En RA usa escala 1:50 para verlo como maqueta sobre una mesa.`);
@@ -641,6 +641,140 @@ function resumenNiveles() {
   const n = EDIF.vis.filter(Boolean).length;
   return `${n} de ${EDIF.niveles.length} niveles visibles. "Ver detalle" abre ese nivel con sus barras en 3D.`;
 }
+
+// ---------- puntos de control georreferenciados (vértices del lindero) ----------
+// geo.json: vértices del levantamiento topográfico (UTM) pasados a coordenadas del modelo de Revit.
+let GEO = null;
+let alinearAlEntrar = false;
+
+function llenarRefs() {
+  const esq = EDIF ? 'huella' : (LOTE.elementos[refIdx]?.marca || 'elemento');
+  let h = `<optgroup label="Esquinas de ${esq}">` + ['1', '2', '3', '4'].map((n) => `<option value="${n}">${n}</option>`).join('') + '</optgroup>';
+  if (GEO) h += '<optgroup label="Vértices del lindero (QR)">' + GEO.puntos.map((p) => `<option value="g:${p.n}">${p.n} · ${p.desc}</option>`).join('') + '</optgroup>';
+  for (const id of ['refA', 'refB']) { const v = $(id).value; $(id).innerHTML = h; if (v) $(id).value = v; }
+  if (!$('refA').value) $('refA').value = '1';
+  if (!$('refB').value || $('refB').value === $('refA').value) $('refB').value = '2';
+  $('filaCota').hidden = !GEO;
+  construirRefs();
+}
+function buscarRef(v) {
+  if (v.startsWith('g:') && GEO) {
+    const p = GEO.puntos.find((q) => q.n === v.slice(2));
+    const o = LOTE.origen_revit_m;
+    return { n: v, p: [p.modelo[0] - o[0], p.modelo[1] - o[1], (+$('cotaPC').value || 0) - o[2]] };
+  }
+  return REFS.find((r) => r.n === v);
+}
+function nombreRef(v) {
+  if (v.startsWith('g:')) return `el vértice ${v.slice(2)} del lindero (centro de su QR)`;
+  return `la esquina ${v} de ${EDIF ? 'la huella del edificio' : LOTE.elementos[refIdx]?.marca}`;
+}
+
+// lector de QR (cámara + BarcodeDetector de Chrome). Se usa ANTES de entrar a la RA: la RA ocupa la cámara.
+const qr = { stream: null, det: null, leidos: [], timer: null };
+function qrTexto(t) {
+  const m = /^NEO-PC:([A-Z])$/.exec(t.trim());
+  return m && GEO && GEO.puntos.find((p) => p.n === m[1]) ? m[1] : null;
+}
+async function abrirQR() {
+  if (!GEO) { estado('Este enlace no trae los puntos de control.'); return; }
+  togglePanel('panelQR', true);
+  qr.leidos = []; pintarQR();
+  if (!('BarcodeDetector' in window)) { $('qrPaso').textContent = 'Este navegador no lee QR. Elige los vértices a mano en "Alinear 2 puntos" (dentro de la RA).'; return; }
+  try {
+    qr.det = new BarcodeDetector({ formats: ['qr_code'] });
+    qr.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+  } catch (e) { $('qrPaso').textContent = 'No se pudo abrir la cámara: ' + e.message; return; }
+  const v = $('qrVideo'); v.srcObject = qr.stream; await v.play();
+  clearInterval(qr.timer);
+  qr.timer = setInterval(async () => {
+    if (v.readyState < 2) return;
+    let cods = [];
+    try { cods = await qr.det.detect(v); } catch { return; }
+    for (const c of cods) {
+      const n = qrTexto(c.rawValue);
+      if (!n) { $('qrPaso').textContent = 'Ese QR no es de un vértice de esta obra.'; continue; }
+      if (qr.leidos.includes(n)) continue;
+      qr.leidos.push(n); navigator.vibrate?.(120); pintarQR();
+      if (qr.leidos.length === 2) cerrarCamara();
+    }
+  }, 250);
+}
+function pintarQR() {
+  $('qrA').textContent = qr.leidos[0] || '—';
+  $('qrB').textContent = qr.leidos[1] || '—';
+  $('qrEntrar').disabled = qr.leidos.length < 2;
+  $('qrPaso').textContent = qr.leidos.length === 0 ? 'Apunta la cámara al QR del primer vértice.'
+    : qr.leidos.length === 1 ? `Leído ${qr.leidos[0]}. Ahora el QR del segundo vértice.`
+    : `Listo: ${qr.leidos[0]} y ${qr.leidos[1]} (${distPC(qr.leidos[0], qr.leidos[1]).toFixed(2)} m entre ellos). Entra a la RA.`;
+}
+function distPC(a, b) {
+  const p = GEO.puntos.find((q) => q.n === a), q = GEO.puntos.find((r) => r.n === b);
+  return Math.hypot(p.modelo[0] - q.modelo[0], p.modelo[1] - q.modelo[1]);
+}
+function cerrarCamara() {
+  clearInterval(qr.timer); qr.timer = null;
+  if (qr.stream) { qr.stream.getTracks().forEach((t) => t.stop()); qr.stream = null; }
+  $('qrVideo').srcObject = null;
+}
+$('btnQR').onclick = () => ($('panelQR').hidden ? abrirQR() : (cerrarCamara(), togglePanel('panelQR', false)));
+$('qrReiniciar').onclick = () => { cerrarCamara(); abrirQR(); };
+$('qrEntrar').onclick = () => {
+  cerrarCamara();
+  $('refA').value = 'g:' + qr.leidos[0]; $('refB').value = 'g:' + qr.leidos[1];
+  if (escala !== 1) setEscala(1);
+  construirRefs();
+  alinearAlEntrar = true;
+  $('btnRA').onclick();
+};
+
+// mapa (Leaflet, cargado solo al abrirlo) con el lindero, la huella y la posición GPS
+let mapa = null, gpsWatch = null, gpsMarca = null, gpsCirc = null;
+function cargarLeaflet() {
+  if (window.L) return Promise.resolve();
+  return new Promise((ok, mal) => {
+    const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css';
+    document.head.appendChild(css);
+    const js = document.createElement('script'); js.src = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js';
+    js.onload = ok; js.onerror = () => mal(new Error('no se pudo cargar el mapa')); document.head.appendChild(js);
+  });
+}
+async function abrirMapa() {
+  if (!GEO) { estado('Este enlace no trae la ubicación de la obra.'); return; }
+  togglePanel('panelMapa', true);
+  try { await cargarLeaflet(); } catch (e) { $('gpsInfo').textContent = e.message; return; }
+  const lin = GEO.puntos.map((p) => [p.lat, p.lon]);
+  const c = lin.reduce((a, p) => [a[0] + p[0] / lin.length, a[1] + p[1] / lin.length], [0, 0]);
+  $('lnkGmaps').href = `https://www.google.com/maps/search/?api=1&query=${c[0].toFixed(6)},${c[1].toFixed(6)}`;
+  if (!mapa) {
+    mapa = L.map('mapa', { zoomControl: true, attributionControl: true }).setView(c, 19);
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+      maxZoom: 21, maxNativeZoom: 17, attribution: 'Imágenes © Esri' }).addTo(mapa);
+    L.polygon(lin, { color: '#ffd60a', weight: 2, fill: false }).addTo(mapa);
+    L.polygon(GEO.huella_latlon, { color: '#4dabf7', weight: 1, fillOpacity: 0.25 }).addTo(mapa);
+    for (const p of GEO.puntos) {
+      if (!['A', 'F', 'L', 'R'].includes(p.n)) continue;
+      L.circleMarker([p.lat, p.lon], { radius: 5, color: '#111', weight: 1, fillColor: '#ffd60a', fillOpacity: 1 })
+        .bindTooltip(p.n, { permanent: true, direction: 'top', offset: [0, -4] }).addTo(mapa);
+    }
+  } else setTimeout(() => mapa.invalidateSize(), 50);
+  setTimeout(() => mapa.invalidateSize(), 100);
+  if (gpsWatch === null && navigator.geolocation) {
+    gpsWatch = navigator.geolocation.watchPosition((pos) => {
+      const ll = [pos.coords.latitude, pos.coords.longitude], acc = pos.coords.accuracy;
+      if (!gpsMarca) { gpsMarca = L.circleMarker(ll, { radius: 6, color: '#fff', weight: 2, fillColor: '#2f7dff', fillOpacity: 1 }).addTo(mapa); gpsCirc = L.circle(ll, { radius: acc, color: '#2f7dff', weight: 1, fillOpacity: 0.1 }).addTo(mapa); }
+      gpsMarca.setLatLng(ll); gpsCirc.setLatLng(ll).setRadius(acc);
+      let mejor = null;
+      for (const p of GEO.puntos) {
+        const d = mapa.distance(ll, [p.lat, p.lon]);
+        if (!mejor || d < mejor.d) mejor = { d, n: p.n };
+      }
+      $('gpsInfo').textContent = `Estás a ~${mejor.d < 1000 ? mejor.d.toFixed(0) + ' m' : (mejor.d / 1000).toFixed(1) + ' km'} del vértice ${mejor.n} (GPS ±${acc.toFixed(0)} m).`;
+    }, (e) => { $('gpsInfo').textContent = 'Sin GPS: ' + e.message; }, { enableHighAccuracy: true, maximumAge: 5000 });
+  }
+}
+$('refA').onchange = $('refB').onchange = $('cotaPC').onchange = () => construirRefs();
+$('btnMapa').onclick = () => ($('panelMapa').hidden ? abrirMapa() : togglePanel('panelMapa', false));
 
 // ---------- proceso constructivo ----------
 // Cada paso muestra lo acumulado hasta él. Los pasos sin nada en la selección actual se saltan.
@@ -704,7 +838,7 @@ function pausar() { clearInterval(proceso.timer); proceso.timer = null; $('pasoP
 function moverPaso(d) { proceso.i += d; aplicarPaso(); }
 
 // ---------- controles de UI ----------
-const paneles = ['panelCapas', 'panelAlinear', 'panelAjuste', 'panelMedir', 'panelElem', 'panelProceso'];
+const paneles = ['panelCapas', 'panelAlinear', 'panelAjuste', 'panelMedir', 'panelElem', 'panelProceso', 'panelMapa', 'panelQR'];
 function togglePanel(id, forzar) {
   for (const p of paneles) if (p !== id) $(p).hidden = true;
   $(id).hidden = forzar === undefined ? !$(id).hidden : !forzar;
@@ -808,7 +942,7 @@ function setModoRA(m) {
   else { $('panelAlinear').hidden = true; $('panelMedir').hidden = true; }
   if (m === 'medir') { medPend = null; estado('Medir: apunta el círculo al primer punto y toca.'); }
   if (m === 'colocar') estado('Mueve el celular despacio hasta ver el círculo amarillo en el piso. Toca para colocar: el centro de ' + (EDIF ? 'el edificio' : LOTE.elementos[refIdx]?.marca || 'la referencia') + ' va en el círculo.');
-  if (m === 'alinear') { alPts = []; marcas.clear(); estado(`Apunta el círculo a la esquina ${$('refA').value} de ${EDIF ? 'la huella del edificio' : LOTE.elementos[refIdx].marca} en el terreno y toca.`); }
+  if (m === 'alinear') { alPts = []; marcas.clear(); estado(`Apunta el círculo a ${nombreRef($('refA').value)} en el terreno y toca.`); }
   if (m === 'listo') estado('');
 }
 $('btnColocar').onclick = () => setModoRA('colocar');
@@ -879,7 +1013,8 @@ $('btnRA').onclick = async () => {
     $('filaInicio').hidden = false; $('filaRA').hidden = true; for (const p of paneles) $(p).hidden = true; minimizarBarra(false);
     estado('');
   });
-  setModoRA('colocar');
+  setModoRA(alinearAlEntrar ? 'alinear' : 'colocar');
+  alinearAlEntrar = false;
 };
 // que los toques sobre los botones no cuenten como toque en la escena
 $('ui').addEventListener('beforexrselect', (e) => { if (e.target.closest('#barra, #info, #estado, #top, #btnMenu')) e.preventDefault(); });
@@ -925,8 +1060,8 @@ function alTocar(frame) {
     alPts.push(p.clone());
     const m = new THREE.Mesh(new THREE.SphereGeometry(0.03, 16, 12), new THREE.MeshBasicMaterial({ color: alPts.length === 1 ? 0x2f7dff : 0x40c057 }));
     m.position.copy(p); marcas.add(m);
-    if (alPts.length === 1) { estado(`Bien. Ahora apunta a la esquina ${$('refB').value} y toca.`); return; }
-    const ra = REFS.find((r) => r.n === $('refA').value), rb = REFS.find((r) => r.n === $('refB').value);
+    if (alPts.length === 1) { estado(`Bien. Ahora apunta a ${nombreRef($('refB').value)} y toca.`); return; }
+    const ra = buscarRef($('refA').value), rb = buscarRef($('refB').value);
     const a = toThree(ra.p).sub(refOrigen).multiplyScalar(escala), b = toThree(rb.p).sub(refOrigen).multiplyScalar(escala);
     const [A, B] = alPts;
     const vm = b.clone().sub(a).setY(0).normalize(), vr = B.clone().sub(A).setY(0).normalize();
@@ -934,7 +1069,7 @@ function alTocar(frame) {
     if (vm.dot(vr) < -0.9999) q = new THREE.Quaternion().setFromAxisAngle(new V3(0, 1, 0), Math.PI);
     else q = new THREE.Quaternion().setFromUnitVectors(vm, vr);
     const pos = A.clone().sub(a.clone().applyQuaternion(q));
-    pos.y = (A.y + B.y) / 2;
+    pos.y = ((A.y - a.y) + (B.y - b.y)) / 2;
     ponerModeloEnMundo(new THREE.Matrix4().compose(pos, q, new V3(escala, escala, escala)), frame);
     const dReal = A.distanceTo(B), dMod = a.distanceTo(b);
     setModoRA('listo');
